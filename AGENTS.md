@@ -16,9 +16,10 @@
 ## 启动与验证
 
 - 启动：`powershell -ExecutionPolicy Bypass -File .\start.ps1`
+- 双击启动：运行项目根目录的 `启动工作流查看器.cmd`，在系统窗口中选择数据库。
 - 自定义数据库：`powershell -ExecutionPolicy Bypass -File .\start.ps1 -Database 'C:\path\scan_config.db'`
 - 语法检查：`.\.venv\Scripts\python.exe -m py_compile .\app.py`
-- API 冒烟测试：启动时添加 `--no-browser`，连接真实只读数据库后检查两个列表和图数据接口。
+- API 冒烟测试：`.\start.ps1 -NoBrowser`，连接真实只读数据库后检查两个列表和图数据接口。
 
 ## 数据与凭据
 
