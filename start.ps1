@@ -2,12 +2,39 @@ param(
     [string]$Database = "$env:USERPROFILE\Desktop\scan_config.db",
     [int]$Port = 8765,
     [switch]$PickDatabase,
+    [ValidateSet("App", "Browser", "None")]
+    [string]$WindowMode = "App",
     [switch]$NoBrowser
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+
+function Find-AppBrowser {
+    $Candidates = @(
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+    )
+
+    foreach ($Candidate in $Candidates) {
+        if ($Candidate -and (Test-Path -LiteralPath $Candidate)) {
+            return $Candidate
+        }
+    }
+
+    foreach ($CommandName in @("chrome.exe", "msedge.exe")) {
+        $Command = Get-Command $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($Command) {
+            return $Command.Source
+        }
+    }
+
+    return $null
+}
 
 if ($PickDatabase) {
     Add-Type -AssemblyName System.Windows.Forms
@@ -43,7 +70,17 @@ if (-not (Test-Path -LiteralPath $Python)) {
 Write-Host "Database: $Database"
 Write-Host "Close this window or press Ctrl+C to stop Workflow Viewer."
 $AppArguments = @((Join-Path $ProjectRoot "app.py"), "--db", $Database, "--port", $Port)
-if ($NoBrowser) {
+if ($NoBrowser -or $WindowMode -eq "None") {
     $AppArguments += "--no-browser"
+} elseif ($WindowMode -eq "App") {
+    $AppBrowser = Find-AppBrowser
+    if ($AppBrowser) {
+        Write-Host "Window mode: desktop app ($AppBrowser)"
+        $AppArguments += @("--app-browser", $AppBrowser)
+    } else {
+        Write-Warning "Chrome or Edge was not found. Falling back to the default browser."
+    }
+} else {
+    Write-Host "Window mode: default browser"
 }
 & $Python @AppArguments

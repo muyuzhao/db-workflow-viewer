@@ -10,13 +10,24 @@
     <div class="app-shell">
       <header class="topbar">
         <div class="brand">
+          <button id="sidebar-toggle" class="topbar-icon-button" type="button" title="收起左侧栏" aria-label="收起左侧栏" aria-expanded="true">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <rect x="2.5" y="3" width="15" height="14" rx="2.5"></rect>
+              <path d="M7 3v14"></path>
+            </svg>
+          </button>
           <span class="brand-mark">WV</span>
           <div>
             <h1>Workflow Viewer</h1>
             <p id="connection-label">等待连接数据库</p>
           </div>
         </div>
+        <div class="topbar-current" aria-live="polite">
+          <p id="table-label" class="eyebrow">WORKFLOW GROUP</p>
+          <h2 id="graph-title">选择一个工作流</h2>
+        </div>
         <div class="topbar-actions">
+          <button id="organize-button" class="ghost-button organize-button" type="button" title="按流程方向重新排列节点">一键整理布局</button>
           <button id="fit-button" class="ghost-button" type="button">适应画布</button>
           <button id="connect-button" class="primary-button" type="button">连接数据库</button>
         </div>
@@ -41,21 +52,20 @@
 
         <section class="canvas-panel">
           <div class="canvas-header">
-            <div>
-              <p id="table-label" class="eyebrow">WORKFLOW GROUP</p>
-              <h2 id="graph-title">选择一个工作流</h2>
-              <p id="graph-warning" class="graph-warning"></p>
-            </div>
+            <p id="graph-warning" class="graph-warning"></p>
             <div id="graph-stats" class="graph-stats"></div>
           </div>
           <div id="canvas-wrap" class="canvas-wrap">
             <svg id="graph-canvas" aria-label="工作流节点图">
               <defs>
                 <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
-                  <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#cbd5e1" stroke-opacity="0.33" stroke-width="1" />
+                  <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#718096" stroke-opacity="0.16" stroke-width="1" />
                 </pattern>
                 <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
-                  <path d="M0,0 L9,4.5 L0,9 Z" fill="#64748b" />
+                  <path d="M0,0 L9,4.5 L0,9 Z" fill="#8996a8" />
+                </marker>
+                <marker id="arrow-selected" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
+                  <path d="M0,0 L9,4.5 L0,9 Z" fill="#2563eb" />
                 </marker>
               </defs>
               <rect class="grid-background" width="100%" height="100%" fill="url(#grid)" />
@@ -74,6 +84,7 @@
               <span id="zoom-label">100%</span>
               <button id="zoom-in" type="button" title="放大">＋</button>
             </div>
+            <div id="copy-toast" class="copy-toast" role="status" aria-live="polite"></div>
           </div>
         </section>
 

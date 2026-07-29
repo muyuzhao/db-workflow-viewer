@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import subprocess
 import threading
 import webbrowser
 from dataclasses import dataclass
@@ -194,8 +195,82 @@ def transform_graph(table: str, row: sqlite.Row) -> dict[str, Any]:
         )
 
     edges: list[dict[str, Any]] = []
-    sink_offset = 0
+    sink_groups: dict[str, dict[str, Any]] = {}
+    for index, relation in enumerate(relations):
+        if int(number(relation.get("dst_node_id"), 0)) != 0:
+            continue
+        data_types = relation.get("data_type") or []
+        # data_type 是工作流最终输出的稳定身份。相同类型的关系表示多条路径
+        # 汇入同一个外部输出，不应在图上重复创建同名终点。
+        identity = json.dumps(data_types, ensure_ascii=False, sort_keys=True)
+        group = sink_groups.setdefault(
+            identity,
+            {
+                "key": f"sink:{len(sink_groups)}",
+                "data_types": data_types,
+                "relations": [],
+                "positions": [],
+            },
+        )
+        group["relations"].append((index, relation))
+        data_positions = relation.get("data_pos") or []
+        if data_positions:
+            raw_position = data_positions[0]
+            group["positions"].append(
+                (
+                    number(raw_position.get("pos_x"), max_x + 360),
+                    -number(raw_position.get("pos_y"), 0),
+                )
+            )
+
     occupied_sink_positions: set[tuple[float, float]] = set()
+    for sink_index, group in enumerate(sink_groups.values()):
+        positions_for_group = group["positions"]
+        x = max(
+            [max_x + 360, *(point[0] for point in positions_for_group)]
+        )
+        y = (
+            sum(point[1] for point in positions_for_group) / len(positions_for_group)
+            if positions_for_group
+            else sink_index * 150
+        )
+        while any(
+            abs(x - used_x) < 240 and abs(y - used_y) < 120
+            for used_x, used_y in occupied_sink_positions
+        ):
+            y += 130
+        occupied_sink_positions.add((x, y))
+        data_types = group["data_types"]
+        type_label = ", ".join(str(item) for item in data_types)
+        relation_count = len(group["relations"])
+        nodes.append(
+            {
+                "key": group["key"],
+                "nodeId": 0,
+                "kind": "sink",
+                "title": f"输出 {type_label}" if type_label else "外部输出",
+                "subtitle": (
+                    f"{relation_count} 条最终输出合并"
+                    if relation_count > 1
+                    else ("data_type" if type_label else "workflow output")
+                ),
+                "x": x,
+                "y": y,
+                "inputs": relation_count,
+                "outputs": 0,
+                "raw": {
+                    "data_type": data_types,
+                    "merged_relation_count": relation_count,
+                    "relations": [relation for _, relation in group["relations"]],
+                },
+            }
+        )
+
+    sink_input_ports = {
+        relation_index: (group["key"], port)
+        for group in sink_groups.values()
+        for port, (relation_index, _) in enumerate(group["relations"])
+    }
     for index, relation in enumerate(relations):
         src_id = int(number(relation.get("src_node_id"), 0))
         dst_id = int(number(relation.get("dst_node_id"), 0))
@@ -205,32 +280,7 @@ def transform_graph(table: str, row: sqlite.Row) -> dict[str, Any]:
         target_key = f"node:{dst_id}"
 
         if dst_id == 0:
-            target_key = f"sink:{index}"
-            data_types = relation.get("data_type") or []
-            type_label = ", ".join(str(item) for item in data_types)
-            data_positions = relation.get("data_pos") or []
-            raw_position = data_positions[0] if data_positions else {}
-            x = number(raw_position.get("pos_x"), max_x + 360)
-            y = -number(raw_position.get("pos_y"), sink_offset * -150)
-            while (x, y) in occupied_sink_positions:
-                y += 110
-            occupied_sink_positions.add((x, y))
-            sink_offset += 1
-            nodes.append(
-                {
-                    "key": target_key,
-                    "nodeId": 0,
-                    "kind": "sink",
-                    "title": f"输出 {type_label}" if type_label else "外部输出",
-                    "subtitle": "data_type" if type_label else "workflow output",
-                    "x": x,
-                    "y": y,
-                    "inputs": 1,
-                    "outputs": 0,
-                    "raw": relation,
-                }
-            )
-            dst_port = 0
+            target_key, dst_port = sink_input_ports[index]
 
         edges.append(
             {
@@ -258,6 +308,10 @@ def transform_graph(table: str, row: sqlite.Row) -> dict[str, Any]:
         "metadata": metadata,
         "warnings": warnings,
         "functionNodeCount": len(regular_nodes),
+        "outputNodeCount": len(sink_groups),
+        "mergedOutputCount": sum(
+            max(0, len(group["relations"]) - 1) for group in sink_groups.values()
+        ),
         "boundaryNodeCount": len(nodes) - len(regular_nodes),
         "nodes": nodes,
         "edges": edges,
@@ -421,7 +475,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default=str(Path.home() / "Desktop" / "scan_config.db"))
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument(
+        "--app-browser",
+        help="Chrome or Edge executable used to open a chromeless desktop app window",
+    )
     return parser.parse_args()
+
+
+def open_user_interface(url: str, app_browser: str | None = None) -> None:
+    if app_browser:
+        subprocess.Popen(
+            [app_browser, f"--app={url}", "--start-maximized"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    webbrowser.open(url)
 
 
 def main() -> None:
@@ -433,7 +502,11 @@ def main() -> None:
     print(f"Workflow Viewer 已启动：{url}")
     print(f"默认数据库：{args.db}")
     if not args.no_browser:
-        threading.Timer(0.5, webbrowser.open, args=(url,)).start()
+        threading.Timer(
+            0.5,
+            open_user_interface,
+            args=(url, args.app_browser),
+        ).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

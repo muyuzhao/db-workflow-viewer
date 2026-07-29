@@ -11,7 +11,7 @@
 - Python 3.13、`sqlcipher3-wheels`、标准库 HTTP 服务。
 - `app.py`：只读数据库访问、API 和静态文件服务。
 - `static/`：无构建步骤的 HTML/CSS/JavaScript 节点图界面。
-- `start.ps1`：Windows 启动入口，首次运行自动创建 `.venv`。
+- `start.ps1`：Windows 启动入口，首次运行自动创建 `.venv`，默认使用 Chrome/Edge 应用窗口模式以隐藏标签页和地址栏。
 
 ## 启动与验证
 

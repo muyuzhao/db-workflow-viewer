@@ -5,6 +5,9 @@ const state = {
   graph: null,
   transform: { x: 0, y: 0, scale: 1 },
   pointer: null,
+  sidebarCollapsed: false,
+  selectedEdgeKey: null,
+  focusedNodeKey: null,
 };
 
 const elements = {
@@ -31,7 +34,12 @@ const elements = {
   detailJson: document.querySelector("#detail-json"),
   graphWarning: document.querySelector("#graph-warning"),
   zoomLabel: document.querySelector("#zoom-label"),
+  sidebar: document.querySelector(".sidebar"),
+  sidebarToggle: document.querySelector("#sidebar-toggle"),
+  copyToast: document.querySelector("#copy-toast"),
 };
+
+let copyToastTimer = null;
 
 const svg = (tag, attributes = {}) => {
   const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -146,6 +154,7 @@ async function loadGraph(id) {
     elements.graphWarning.classList.toggle("visible", Boolean(warning));
     elements.stats.innerHTML = [
       [graph.functionNodeCount, "函数节点"],
+      [graph.outputNodeCount ?? graph.nodes.filter((node) => node.kind === "sink").length, "最终输出"],
       [graph.edges.length, "连线"],
     ].map(([value, label]) => `<div class="stat"><strong>${value}</strong><span>${label}</span></div>`).join("");
     renderGraph();
@@ -169,6 +178,8 @@ function portY(node, port, count) {
 }
 
 function renderGraph() {
+  state.selectedEdgeKey = null;
+  state.focusedNodeKey = null;
   elements.nodes.replaceChildren();
   elements.edges.replaceChildren();
   if (!state.graph?.nodes.length) {
@@ -191,16 +202,38 @@ function renderGraph() {
     const x2 = target.x;
     const y2 = target.y + portY(target, Math.min(edge.targetPort, Math.max(0, target.inputs - 1)), target.inputs);
     const bend = Math.max(70, Math.abs(x2 - x1) * 0.45);
+    const pathData = `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
     const path = svg("path", {
       class: `edge${edge.dataTypes.length ? " typed" : ""}`,
-      d: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`,
+      d: pathData,
+      "data-edge-key": edge.key,
+      "data-source": edge.source,
+      "data-target": edge.target,
     });
     const title = svg("title");
     title.textContent = `端口 ${edge.sourcePort} → ${edge.targetPort}${edge.dataTypes.length ? ` · data_type ${edge.dataTypes.join(", ")}` : ""}`;
     path.append(title);
     elements.edges.append(path);
-    if (edge.dataTypes.length) {
-      const label = svg("text", { class: "edge-label", x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 6, "text-anchor": "middle" });
+    const hitPath = svg("path", {
+      class: "edge-hit",
+      d: pathData,
+      "data-edge-key": edge.key,
+    });
+    hitPath.addEventListener("pointerdown", (event) => event.stopPropagation());
+    hitPath.addEventListener("pointerenter", () => path.classList.add("hovered"));
+    hitPath.addEventListener("pointerleave", () => path.classList.remove("hovered"));
+    hitPath.addEventListener("click", (event) => {
+      event.stopPropagation();
+      selectEdge(edge.key);
+    });
+    hitPath.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearEdgeSelection();
+    });
+    elements.edges.append(hitPath);
+    if (edge.dataTypes.length && target.kind !== "sink") {
+      const label = svg("text", { class: "edge-label", x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 6, "text-anchor": "middle", "data-edge-key": edge.key });
       label.textContent = edge.dataTypes.join(",");
       elements.edges.append(label);
     }
@@ -208,7 +241,7 @@ function renderGraph() {
 
   state.graph.nodes.forEach((node) => {
     const { width, height } = nodeDimensions(node);
-    const group = svg("g", { class: `node ${node.kind}`, transform: `translate(${node.x} ${node.y})`, tabindex: "0" });
+    const group = svg("g", { class: `node ${node.kind}`, transform: `translate(${node.x} ${node.y})`, tabindex: "0", "data-node-key": node.key });
     const card = svg("rect", { class: "node-card", width, height, rx: 11 });
     const divider = svg("line", { class: "node-divider", x1: 0, x2: width, y1: 50, y2: 50 });
     const title = svg("text", { class: "node-title", x: 14, y: 22 });
@@ -218,6 +251,11 @@ function renderGraph() {
     const id = svg("text", { class: "node-id", x: width - 12, y: 20, "text-anchor": "end" });
     id.textContent = node.kind === "node" ? `#${node.nodeId}` : node.kind.toUpperCase();
     group.append(card, divider, title, subtitle, id);
+    title.addEventListener("pointerdown", (event) => event.stopPropagation());
+    title.addEventListener("click", (event) => {
+      event.stopPropagation();
+      selectFunctionName(title, node, group);
+    });
 
     Array.from({ length: node.inputs }).forEach((_, port) => {
       const y = portY(node, port, node.inputs);
@@ -235,12 +273,58 @@ function renderGraph() {
     });
     group.addEventListener("click", (event) => {
       event.stopPropagation();
-      selectNode(group, node);
+    });
+    group.addEventListener("dblclick", (event) => {
+      event.stopPropagation();
+      showNodeDetails(group, node);
     });
     group.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") selectNode(group, node);
+      if (event.key === "Enter") showNodeDetails(group, node);
+      if (event.key === " ") focusNode(group, node);
     });
     elements.nodes.append(group);
+  });
+}
+
+function showCopyToast(message) {
+  elements.copyToast.textContent = message;
+  elements.copyToast.classList.add("visible");
+  clearTimeout(copyToastTimer);
+  copyToastTimer = setTimeout(() => elements.copyToast.classList.remove("visible"), 1600);
+}
+
+function selectFunctionName(titleElement, node, group) {
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(titleElement);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  focusNode(group, node);
+  titleElement.classList.add("copied");
+  setTimeout(() => titleElement.classList.remove("copied"), 900);
+
+  const fallbackCopy = () => {
+    try { document.execCommand("copy"); } catch {}
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(node.title).catch(fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
+  showCopyToast(`已选中并复制：${node.title}`);
+}
+
+function clearEdgeSelection() {
+  state.selectedEdgeKey = null;
+  elements.edges.querySelectorAll(".edge.selected").forEach((item) => item.classList.remove("selected"));
+}
+
+function selectEdge(edgeKey) {
+  hideDetails();
+  clearEdgeSelection();
+  state.selectedEdgeKey = edgeKey;
+  elements.edges.querySelectorAll(".edge").forEach((item) => {
+    item.classList.toggle("selected", item.dataset.edgeKey === edgeKey);
   });
 }
 
@@ -249,9 +333,36 @@ function truncate(value, length) {
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 }
 
-function selectNode(group, node) {
-  elements.nodes.querySelectorAll(".node.selected").forEach((item) => item.classList.remove("selected"));
+function focusNode(group, node) {
+  hideDetails();
+  clearNodeFocus();
+  clearEdgeSelection();
+  state.focusedNodeKey = node.key;
+  elements.nodes.querySelectorAll(".node").forEach((item) => item.classList.remove("selected", "related", "muted"));
+  elements.edges.querySelectorAll(".edge, .edge-label").forEach((item) => item.classList.remove("related", "muted"));
   group.classList.add("selected");
+  const relatedEdges = new Set(
+    state.graph.edges
+      .filter((edge) => edge.source === node.key || edge.target === node.key)
+      .map((edge) => edge.key),
+  );
+  const relatedNodes = new Set([node.key]);
+  state.graph.edges.forEach((edge) => {
+    if (!relatedEdges.has(edge.key)) return;
+    relatedNodes.add(edge.source);
+    relatedNodes.add(edge.target);
+  });
+  elements.nodes.querySelectorAll(".node").forEach((item) => {
+    if (item === group) return;
+    item.classList.add(relatedNodes.has(item.dataset.nodeKey) ? "related" : "muted");
+  });
+  elements.edges.querySelectorAll(".edge, .edge-label").forEach((item) => {
+    item.classList.add(relatedEdges.has(item.dataset.edgeKey) ? "related" : "muted");
+  });
+}
+
+function showNodeDetails(group, node) {
+  focusNode(group, node);
   elements.detail.classList.add("open");
   elements.detailTitle.textContent = node.title;
   const details = [
@@ -272,8 +383,117 @@ function selectNode(group, node) {
 }
 
 function closeDetails() {
+  hideDetails();
+  clearNodeFocus();
+}
+
+function hideDetails() {
   elements.detail.classList.remove("open");
-  elements.nodes.querySelectorAll(".node.selected").forEach((item) => item.classList.remove("selected"));
+}
+
+function clearNodeFocus() {
+  state.focusedNodeKey = null;
+  elements.nodes.querySelectorAll(".node").forEach((item) => item.classList.remove("selected", "related", "muted"));
+  elements.edges.querySelectorAll(".edge, .edge-label").forEach((item) => item.classList.remove("related", "muted"));
+}
+
+function organizeGraph() {
+  if (!state.graph?.nodes.length) return;
+  closeDetails();
+
+  const nodes = state.graph.nodes;
+  const nodeMap = new Map(nodes.map((node) => [node.key, node]));
+  const incoming = new Map(nodes.map((node) => [node.key, []]));
+  const outgoing = new Map(nodes.map((node) => [node.key, []]));
+  state.graph.edges.forEach((edge) => {
+    if (!nodeMap.has(edge.source) || !nodeMap.has(edge.target) || edge.source === edge.target) return;
+    outgoing.get(edge.source).push(edge.target);
+    incoming.get(edge.target).push(edge.source);
+  });
+
+  const originalOrder = new Map(
+    [...nodes]
+      .sort((a, b) => a.y - b.y || a.x - b.x)
+      .map((node, index) => [node.key, index]),
+  );
+  const indegree = new Map(nodes.map((node) => [node.key, incoming.get(node.key).length]));
+  const layerByKey = new Map(nodes.map((node) => [node.key, 0]));
+  const queue = nodes
+    .filter((node) => indegree.get(node.key) === 0)
+    .sort((a, b) => originalOrder.get(a.key) - originalOrder.get(b.key));
+  const processed = new Set();
+
+  while (queue.length) {
+    const node = queue.shift();
+    if (processed.has(node.key)) continue;
+    processed.add(node.key);
+    outgoing.get(node.key).forEach((targetKey) => {
+      layerByKey.set(targetKey, Math.max(layerByKey.get(targetKey), layerByKey.get(node.key) + 1));
+      indegree.set(targetKey, indegree.get(targetKey) - 1);
+      if (indegree.get(targetKey) === 0) {
+        queue.push(nodeMap.get(targetKey));
+        queue.sort((a, b) => originalOrder.get(a.key) - originalOrder.get(b.key));
+      }
+    });
+  }
+
+  // 环内节点无法进入拓扑队列；保留其原始横向顺序，仍能得到稳定、可用的布局。
+  const unresolved = nodes.filter((node) => !processed.has(node.key)).sort((a, b) => a.x - b.x || a.y - b.y);
+  unresolved.forEach((node, index) => {
+    const knownPredecessorLayers = incoming.get(node.key)
+      .filter((key) => processed.has(key))
+      .map((key) => layerByKey.get(key) + 1);
+    layerByKey.set(node.key, Math.max(knownPredecessorLayers.length ? Math.max(...knownPredecessorLayers) : 0, index));
+  });
+
+  const maxLayer = Math.max(...layerByKey.values());
+  const layers = Array.from({ length: maxLayer + 1 }, () => []);
+  nodes.forEach((node) => layers[layerByKey.get(node.key)].push(node));
+  layers.forEach((layer) => layer.sort((a, b) => originalOrder.get(a.key) - originalOrder.get(b.key)));
+
+  const reorderLayer = (layerIndex, neighborMap) => {
+    const layer = layers[layerIndex];
+    const positions = new Map(layers.flatMap((items) => items.map((node, index) => [node.key, index])));
+    const previous = new Map(layer.map((node, index) => [node.key, index]));
+    const barycenter = (node) => {
+      const values = neighborMap.get(node.key).map((key) => positions.get(key)).filter(Number.isFinite);
+      return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : previous.get(node.key);
+    };
+    layer.sort((a, b) => barycenter(a) - barycenter(b) || previous.get(a.key) - previous.get(b.key));
+  };
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    for (let layer = 1; layer < layers.length; layer += 1) reorderLayer(layer, incoming);
+    for (let layer = layers.length - 2; layer >= 0; layer -= 1) reorderLayer(layer, outgoing);
+  }
+
+  const horizontalGap = 145;
+  const verticalGap = 42;
+  const layerHeights = layers.map((layer) =>
+    layer.reduce((total, node) => total + nodeDimensions(node).height, 0) + Math.max(0, layer.length - 1) * verticalGap
+  );
+  const graphHeight = Math.max(...layerHeights);
+  layers.forEach((layer, layerIndex) => {
+    let y = (graphHeight - layerHeights[layerIndex]) / 2;
+    layer.forEach((node) => {
+      node.x = layerIndex * (nodeDimensions(node).width + horizontalGap);
+      node.y = Math.round(y);
+      y += nodeDimensions(node).height + verticalGap;
+    });
+  });
+
+  renderGraph();
+  requestAnimationFrame(fitGraph);
+}
+
+function setSidebarCollapsed(collapsed, fitAfterTransition = true) {
+  state.sidebarCollapsed = collapsed;
+  document.body.classList.toggle("sidebar-collapsed", collapsed);
+  elements.sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+  elements.sidebarToggle.setAttribute("aria-label", collapsed ? "展开左侧栏" : "收起左侧栏");
+  elements.sidebarToggle.title = collapsed ? "展开左侧栏" : "收起左侧栏";
+  try { localStorage.setItem("workflow-viewer-sidebar-collapsed", String(collapsed)); } catch {}
+  if (fitAfterTransition && state.graph) setTimeout(fitGraph, 220);
 }
 
 function applyTransform() {
@@ -332,7 +552,9 @@ elements.form.addEventListener("submit", connectDatabase);
 document.querySelector("#connect-button").addEventListener("click", showConnectDialog);
 document.querySelector("#cancel-connect").addEventListener("click", () => elements.dialog.close());
 document.querySelector("#fit-button").addEventListener("click", fitGraph);
-document.querySelector("#detail-close").addEventListener("click", closeDetails);
+document.querySelector("#organize-button").addEventListener("click", organizeGraph);
+elements.sidebarToggle.addEventListener("click", () => setSidebarCollapsed(!state.sidebarCollapsed));
+document.querySelector("#detail-close").addEventListener("click", hideDetails);
 document.querySelector("#zoom-in").addEventListener("click", () => {
   const rect = elements.canvas.getBoundingClientRect();
   zoomAt(1.2, rect.left + rect.width / 2, rect.top + rect.height / 2);
@@ -362,9 +584,21 @@ elements.canvas.addEventListener("pointerup", () => {
   state.pointer = null;
   elements.canvas.classList.remove("dragging");
 });
-elements.canvas.addEventListener("click", closeDetails);
+elements.canvas.addEventListener("contextmenu", (event) => {
+  if (event.target !== elements.canvas) return;
+  event.preventDefault();
+  closeDetails();
+  clearEdgeSelection();
+  window.getSelection()?.removeAllRanges();
+});
 
 window.addEventListener("resize", () => state.graph && fitGraph());
+
+try {
+  setSidebarCollapsed(localStorage.getItem("workflow-viewer-sidebar-collapsed") === "true", false);
+} catch {
+  setSidebarCollapsed(false, false);
+}
 
 (async function bootstrap() {
   try {
