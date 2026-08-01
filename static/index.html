@@ -27,8 +27,10 @@
           <h2 id="graph-title">选择一个工作流</h2>
         </div>
         <div class="topbar-actions">
-          <button id="organize-button" class="ghost-button organize-button" type="button" title="按流程方向重新排列节点">一键整理布局</button>
-          <button id="fit-button" class="ghost-button" type="button">适应画布</button>
+          <button id="help-button" class="ghost-button help-button" type="button">？ 使用说明</button>
+          <button id="edit-button" class="ghost-button" type="button" disabled>编辑</button>
+          <button id="discard-button" class="danger-ghost-button editing-only" type="button">放弃</button>
+          <button id="save-button" class="primary-button editing-only" type="button" disabled>保存</button>
           <button id="connect-button" class="primary-button" type="button">连接数据库</button>
         </div>
       </header>
@@ -51,10 +53,6 @@
         </aside>
 
         <section class="canvas-panel">
-          <div class="canvas-header">
-            <p id="graph-warning" class="graph-warning"></p>
-            <div id="graph-stats" class="graph-stats"></div>
-          </div>
           <div id="canvas-wrap" class="canvas-wrap">
             <svg id="graph-canvas" aria-label="工作流节点图">
               <defs>
@@ -74,11 +72,28 @@
                 <g id="nodes-layer"></g>
               </g>
             </svg>
+            <nav class="canvas-toolbar" aria-label="画布和编辑工具">
+              <button id="organize-button" class="canvas-tool organize-tool" type="button" data-tooltip="整理显示布局（不写入数据库）" aria-label="整理显示布局">排</button>
+              <button id="fit-button" class="canvas-tool" type="button" data-tooltip="适应画布" aria-label="适应画布">框</button>
+              <div class="editor-tool-group">
+                <span class="tool-separator" aria-hidden="true"></span>
+                <button id="new-node-button" class="canvas-tool" type="button" data-tooltip="新建函数节点" aria-label="新建函数节点">＋N</button>
+                <button id="new-output-button" class="canvas-tool sdk-tool" type="button" data-tooltip="新建黄色 SDK 输出" aria-label="新建 SDK 输出">＋S</button>
+                <button id="duplicate-node-button" class="canvas-tool" type="button" data-tooltip="复制选中节点" aria-label="复制选中节点" disabled>复</button>
+                <button id="insert-node-button" class="canvas-tool" type="button" data-tooltip="在选中连线上插入节点" aria-label="在线上插入节点" disabled>插</button>
+                <button id="delete-selection-button" class="canvas-tool danger-tool" type="button" data-tooltip="删除选中节点或连线（Delete）" aria-label="删除选中节点或连线" disabled>删</button>
+                <span class="tool-separator" aria-hidden="true"></span>
+                <button id="undo-button" class="canvas-tool" type="button" data-tooltip="撤销（Ctrl+Z）" aria-label="撤销" disabled>↶</button>
+                <button id="redo-button" class="canvas-tool" type="button" data-tooltip="重做（Ctrl+Y）" aria-label="重做" disabled>↷</button>
+              </div>
+            </nav>
+            <p id="graph-warning" class="graph-warning"></p>
             <div id="empty-state" class="empty-state">
               <div class="empty-icon">⌘</div>
               <h3>连接数据库后开始查看</h3>
               <p>支持滚轮缩放、拖拽画布以及点击节点查看完整配置。</p>
             </div>
+            <div id="graph-stats" class="graph-stats"></div>
             <div class="zoom-controls">
               <button id="zoom-out" type="button" title="缩小">−</button>
               <span id="zoom-label">100%</span>
@@ -102,13 +117,78 @@
       </main>
     </div>
 
+    <dialog id="help-dialog" class="help-dialog">
+      <form method="dialog">
+        <div class="dialog-heading">
+          <span class="brand-mark">?</span>
+          <div>
+            <h2>工作流查看与编辑说明</h2>
+            <p>常用操作都在画布左侧工具栏；进入编辑前可以先浏览下面的规则。</p>
+          </div>
+        </div>
+        <div class="help-grid">
+          <section>
+            <h3>查看与定位</h3>
+            <ul>
+              <li>左侧可按名称、ID、函数或备注搜索工作流。</li>
+              <li>滚轮缩放，拖动画布平移；右下角可精确缩放。</li>
+              <li>“排”只整理当前显示，不会修改数据库坐标。</li>
+            </ul>
+          </section>
+          <section>
+            <h3>函数节点</h3>
+            <ul>
+              <li>双击节点修改函数名、插件和端口数量。</li>
+              <li>左侧“＋N”新建，“复”复制；拖动节点调整保存位置。</li>
+              <li>选中后点“删”或按 Delete 删除，其他节点 ID 不重排。</li>
+            </ul>
+          </section>
+          <section>
+            <h3>连线与端口</h3>
+            <ul>
+              <li>从输出端口拖到输入端口即可新建连线。</li>
+              <li>单击连线后拖动两端控制点，可以改接端口。</li>
+              <li>选中连线后点“插”，可自动拆线并插入新节点。</li>
+            </ul>
+          </section>
+          <section>
+            <h3>黄色 SDK 输出</h3>
+            <ul>
+              <li>“＋S”创建最终输出并设置 data_type。</li>
+              <li>黄色节点必须显式连接；只有这类连线保留 data_type 和 data_pos。</li>
+              <li>拖动黄色节点会修改其所有输出连线的位置数据。</li>
+            </ul>
+          </section>
+          <section>
+            <h3>保存与检查</h3>
+            <ul>
+              <li>保存前会展示真正受影响的节点和连线 JSON。</li>
+              <li>确认保存时先创建加密备份，再在单个事务中写入。</li>
+              <li>“放弃”会恢复本次编辑前的完整工作流。</li>
+            </ul>
+          </section>
+          <section>
+            <h3>快捷键</h3>
+            <ul>
+              <li><kbd>Ctrl+S</kbd> 保存，<kbd>Ctrl+Z</kbd> 撤销，<kbd>Ctrl+Y</kbd> 重做。</li>
+              <li><kbd>Delete</kbd> 删除选中项，<kbd>Esc</kbd> 取消正在拖动的连线。</li>
+              <li>编辑模式下右键画布可在该位置新建节点。</li>
+            </ul>
+          </section>
+        </div>
+        <div class="dialog-actions">
+          <button class="primary-button" type="submit">知道了</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="connect-dialog">
       <form id="connect-form" method="dialog">
         <div class="dialog-heading">
           <span class="brand-mark">DB</span>
           <div>
             <h2>连接加密数据库</h2>
-            <p>数据库以只读方式打开，密码仅保存在当前进程内存中。</p>
+            <p>浏览时数据库只读；只有确认保存编辑时才短暂写入。密码仅保存在当前进程内存中。</p>
           </div>
         </div>
         <label>
@@ -124,6 +204,110 @@
           <button id="cancel-connect" class="ghost-button" type="button">取消</button>
           <button id="submit-connect" class="primary-button" type="submit">打开数据库</button>
         </div>
+      </form>
+    </dialog>
+
+    <dialog id="node-dialog">
+      <form id="node-form" method="dialog">
+        <div class="dialog-heading">
+          <span class="brand-mark">FN</span>
+          <div>
+            <h2 id="node-dialog-title">新建节点</h2>
+            <p>设置函数名称和端口数量。其他原始配置会完整保留。</p>
+          </div>
+        </div>
+        <div class="node-form-grid">
+          <label id="node-template-label" class="wide-field">
+            <span>从已有函数模板创建</span>
+            <select id="node-template">
+              <option value="">空白标准模板</option>
+            </select>
+          </label>
+          <label class="wide-field">
+            <span>函数名称</span>
+            <input id="node-func" name="func" autocomplete="off" required />
+          </label>
+          <label class="wide-field">
+            <span>插件</span>
+            <input id="node-plugin" name="plugin" autocomplete="off" />
+          </label>
+          <label>
+            <span>输入端口数</span>
+            <input id="node-inputs" name="inputs" type="number" min="0" max="1000" required />
+          </label>
+          <label>
+            <span>输出端口数</span>
+            <input id="node-outputs" name="outputs" type="number" min="0" max="1000" required />
+          </label>
+        </div>
+        <p id="node-form-error" class="form-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button id="cancel-node" class="ghost-button" type="button">取消</button>
+          <button id="submit-node" class="primary-button" type="submit">创建节点</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="output-dialog">
+      <form id="output-form" method="dialog">
+        <div class="dialog-heading">
+          <span class="brand-mark output-mark">SDK</span>
+          <div>
+            <h2 id="output-dialog-title">新建 SDK 输出</h2>
+            <p>黄色节点代表最终交给 SDK 的输出。创建后请从函数输出端口连接到它。</p>
+          </div>
+        </div>
+        <label>
+          <span>data_type</span>
+          <input id="output-data-types" autocomplete="off" placeholder="例如：25；多个编号用逗号分隔" required />
+        </label>
+        <p id="output-form-error" class="form-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button id="cancel-output" class="ghost-button" type="button">取消</button>
+          <button id="submit-output" class="primary-button" type="submit">创建输出</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="save-preview-dialog" class="wide-dialog">
+      <form id="save-preview-form" method="dialog">
+        <section class="save-preview-main">
+          <div class="dialog-heading">
+            <span class="brand-mark">✓</span>
+            <div>
+              <h2>保存前检查</h2>
+              <p>确认本次写入范围和可能影响执行结果的风险。</p>
+            </div>
+          </div>
+          <div id="save-preview-summary" class="preview-summary"></div>
+          <div id="save-preview-warnings" class="preview-warnings"></div>
+          <section class="audit-details">
+            <h3 class="audit-heading">数据库结构统计</h3>
+            <div id="audit-summary" class="audit-summary"></div>
+          </section>
+          <div class="dialog-actions">
+            <button id="cancel-save-preview" class="ghost-button" type="button">返回编辑</button>
+            <button id="confirm-save" class="primary-button" type="submit">确认备份并保存</button>
+          </div>
+        </section>
+        <aside id="json-preview-panel" class="json-preview-panel">
+          <div class="json-preview-heading">
+            <div>
+              <p class="eyebrow">AFFECTED JSON</p>
+              <h3>本次受影响部分</h3>
+            </div>
+          </div>
+          <div class="json-preview-columns">
+            <section>
+              <h3>改动前（仅受影响部分）</h3>
+              <pre id="original-json-preview"></pre>
+            </section>
+            <section>
+              <h3>改动后（仅受影响部分）</h3>
+              <pre id="saved-json-preview"></pre>
+            </section>
+          </div>
+        </aside>
       </form>
     </dialog>
 

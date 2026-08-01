@@ -1,11 +1,50 @@
 import json
+import tempfile
 import unittest
 from unittest import mock
+from pathlib import Path
 
-from app import open_user_interface, transform_graph
+from sqlcipher3 import dbapi2 as sqlite
+
+from app import (
+    AppError,
+    ConflictError,
+    DatabaseSession,
+    audit_database,
+    open_user_interface,
+    save_workflow_edit,
+    transform_graph,
+    validate_workflow_edit,
+    workflow_revision,
+)
 
 
 class TransformGraphTests(unittest.TestCase):
+    def test_sdk_output_keeps_stored_position(self) -> None:
+        row = {
+            "id": 1,
+            "name": "position",
+            "server_type": 0,
+            "merge_node": "",
+            "merge_nodes": json.dumps([
+                {"id": 1, "func": "first", "input_num": 0, "output_num": 1, "posx": 400, "posy": 0}
+            ]),
+            "relations": json.dumps([{
+                "src_node_id": 1,
+                "src_port_id": 0,
+                "dst_node_id": 0,
+                "dst_port_id": 0,
+                "data_type": [25],
+                "data_pos": [{"pos_x": 100, "pos_y": -50}],
+            }]),
+        }
+
+        graph = transform_graph("workflow_group", row)
+        sink = next(node for node in graph["nodes"] if node["kind"] == "sink")
+
+        self.assertEqual(sink["x"], 100)
+        self.assertEqual(sink["y"], 50)
+
     def test_same_output_type_is_consolidated_without_losing_edges(self) -> None:
         nodes = [
             {"id": 1, "func": "first", "input_num": 0, "output_num": 1},
@@ -66,6 +105,112 @@ class TransformGraphTests(unittest.TestCase):
         self.assertEqual(arguments[0], r"C:\Chrome\chrome.exe")
         self.assertIn("--app=http://127.0.0.1:8765", arguments)
         self.assertIn("--start-maximized", arguments)
+
+
+class WorkflowEditTests(unittest.TestCase):
+    def test_validation_rejects_relation_outside_port_range(self) -> None:
+        nodes = [{"id": 1, "func": "sample", "input_num": 1, "output_num": 1}]
+        relations = [{
+            "src_node_id": 1,
+            "src_port_id": 2,
+            "dst_node_id": 0,
+            "dst_port_id": 0,
+            "data_type": [],
+        }]
+
+        with self.assertRaisesRegex(AppError, "输出端口范围"):
+            validate_workflow_edit(nodes, relations)
+
+    def test_validation_keeps_sdk_fields_only_for_final_output(self) -> None:
+        nodes = [
+            {"id": 1, "func": "first", "input_num": 1, "output_num": 1},
+            {"id": 2, "func": "second", "input_num": 1, "output_num": 1},
+        ]
+        internal = {
+            "src_node_id": 1,
+            "src_port_id": 0,
+            "dst_node_id": 2,
+            "dst_port_id": 0,
+            "data_type": [],
+            "data_pos": [{"pos_x": 10, "pos_y": 20}],
+        }
+        sdk_output = {
+            "src_node_id": 2,
+            "src_port_id": 0,
+            "dst_node_id": 0,
+            "dst_port_id": 0,
+            "data_type": [25],
+            "data_pos": [{"pos_x": 100, "pos_y": -200}],
+        }
+
+        _, validated = validate_workflow_edit(nodes, [internal, sdk_output])
+
+        self.assertNotIn("data_type", validated[0])
+        self.assertNotIn("data_pos", validated[0])
+        self.assertEqual(validated[1]["data_type"], [25])
+        self.assertEqual(validated[1]["data_pos"], [{"pos_x": 100, "pos_y": -200}])
+
+    def test_save_updates_only_selected_fields_and_creates_encrypted_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "scan_config.db"
+            password = "test-password"
+            connection = sqlite.connect(str(path))
+            connection.execute(f"PRAGMA key='{password}'")
+            connection.execute("PRAGMA cipher_compatibility=4")
+            connection.execute(
+                "CREATE TABLE workflow_group ("
+                "id INTEGER PRIMARY KEY, name TEXT, server_type INTEGER, merge_node TEXT, "
+                "merge_nodes TEXT, relations TEXT)"
+            )
+            connection.execute(
+                "CREATE TABLE workflow_library ("
+                "id INTEGER PRIMARY KEY, name TEXT, note TEXT, nodes TEXT, "
+                "initial_nodes TEXT, relations TEXT, config TEXT)"
+            )
+            original_nodes = [{"id": 1, "func": "old", "input_num": 1, "output_num": 1}]
+            connection.execute(
+                "INSERT INTO workflow_group VALUES (?, ?, ?, ?, ?, ?)",
+                (1, "keep-name", 7, "keep-merge", json.dumps(original_nodes), "[]"),
+            )
+            connection.commit()
+            connection.close()
+
+            session = DatabaseSession(path=path, password=password)
+            with session.open() as read_connection:
+                row = read_connection.execute("SELECT * FROM workflow_group WHERE id = 1").fetchone()
+                revision = workflow_revision("workflow_group", row)
+
+            audit = audit_database(session)
+            self.assertEqual(audit["summary"]["workflowCount"], 1)
+            self.assertEqual(audit["summary"]["nodeCount"], 1)
+            self.assertEqual(audit["templates"][0]["func"], "old")
+
+            edited_nodes = [{"id": 1, "func": "new", "input_num": 1, "output_num": 1}]
+            result = save_workflow_edit(session, "workflow_group", 1, revision, edited_nodes, [])
+
+            self.assertEqual(result["graph"]["nodes"][0]["title"], "new")
+            backup_path = Path(result["backupPath"])
+            self.assertTrue(backup_path.is_file())
+            with session.open() as read_connection:
+                saved = read_connection.execute(
+                    "SELECT name, server_type, merge_node, merge_nodes FROM workflow_group WHERE id = 1"
+                ).fetchone()
+            self.assertEqual(saved["name"], "keep-name")
+            self.assertEqual(saved["server_type"], 7)
+            self.assertEqual(saved["merge_node"], "keep-merge")
+            self.assertEqual(json.loads(saved["merge_nodes"])[0]["func"], "new")
+
+            backup = sqlite.connect(str(backup_path))
+            backup.execute(f"PRAGMA key='{password}'")
+            backup.execute("PRAGMA cipher_compatibility=4")
+            backed_up_nodes = backup.execute(
+                "SELECT merge_nodes FROM workflow_group WHERE id = 1"
+            ).fetchone()[0]
+            backup.close()
+            self.assertEqual(json.loads(backed_up_nodes)[0]["func"], "old")
+
+            with self.assertRaises(ConflictError):
+                save_workflow_edit(session, "workflow_group", 1, revision, edited_nodes, [])
 
 
 if __name__ == "__main__":

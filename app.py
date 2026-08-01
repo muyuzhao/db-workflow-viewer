@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import mimetypes
 import subprocess
 import threading
 import webbrowser
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urlparse
 
 from sqlcipher3 import dbapi2 as sqlite
@@ -22,6 +26,10 @@ ALLOWED_TABLES = {"workflow_group", "workflow_library"}
 
 
 class AppError(Exception):
+    pass
+
+
+class ConflictError(AppError):
     pass
 
 
@@ -67,18 +75,24 @@ class DatabaseSession:
 
         return {"path": str(path), "counts": counts}
 
-    def open(self) -> sqlite.Connection:
+    @contextmanager
+    def open(self, *, writable: bool = False) -> Iterator[sqlite.Connection]:
         if not self.connected:
             raise AppError("尚未连接数据库")
         assert self.path is not None and self.password is not None
-        uri = f"file:{self.path.as_posix()}?mode=ro"
+        mode = "rw" if writable else "ro"
+        uri = f"file:{self.path.as_posix()}?mode={mode}"
         connection = sqlite.connect(uri, uri=True, check_same_thread=False)
-        escaped_password = self.password.replace("'", "''")
-        connection.execute(f"PRAGMA key='{escaped_password}'")
-        connection.execute("PRAGMA cipher_compatibility=4")
-        connection.execute("PRAGMA query_only=ON")
-        connection.row_factory = sqlite.Row
-        return connection
+        try:
+            escaped_password = self.password.replace("'", "''")
+            connection.execute(f"PRAGMA key='{escaped_password}'")
+            connection.execute("PRAGMA cipher_compatibility=4")
+            if not writable:
+                connection.execute("PRAGMA query_only=ON")
+            connection.row_factory = sqlite.Row
+            yield connection
+        finally:
+            connection.close()
 
 
 SESSION = DatabaseSession()
@@ -100,6 +114,280 @@ def number(value: Any, default: float = 0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def workflow_revision(table: str, row: sqlite.Row | dict[str, Any]) -> str:
+    node_field = "merge_nodes" if table == "workflow_group" else "nodes"
+    digest = hashlib.sha256()
+    for field in (node_field, "relations"):
+        value = row[field] or ""
+        digest.update(str(value).encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def integer_field(value: Any, label: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        raise AppError(f"{label} 必须是整数")
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as error:
+        raise AppError(f"{label} 必须是整数") from error
+    if result < minimum:
+        raise AppError(f"{label} 不能小于 {minimum}")
+    return result
+
+
+def validate_workflow_edit(
+    nodes_value: Any, relations_value: Any
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not isinstance(nodes_value, list) or len(nodes_value) > 10_000:
+        raise AppError("节点数据必须是数组，且不能超过 10000 个节点")
+    if not isinstance(relations_value, list) or len(relations_value) > 100_000:
+        raise AppError("连线数据必须是数组，且不能超过 100000 条")
+
+    nodes: list[dict[str, Any]] = []
+    node_ports: dict[int, tuple[int, int]] = {}
+    for index, raw in enumerate(nodes_value):
+        if not isinstance(raw, dict):
+            raise AppError(f"第 {index + 1} 个节点不是对象")
+        node = dict(raw)
+        node_id = integer_field(node.get("id"), f"第 {index + 1} 个节点 ID", minimum=1)
+        if node_id in node_ports:
+            raise AppError(f"节点 ID {node_id} 重复")
+        func = node.get("func")
+        if not isinstance(func, str) or not func.strip():
+            raise AppError(f"节点 {node_id} 的函数名称不能为空")
+        inputs = integer_field(node.get("input_num", 0), f"节点 {node_id} 输入端口数")
+        outputs = integer_field(node.get("output_num", 0), f"节点 {node_id} 输出端口数")
+        if inputs > 1000 or outputs > 1000:
+            raise AppError(f"节点 {node_id} 的端口数不能超过 1000")
+        for coordinate in ("posx", "posy"):
+            try:
+                coordinate_value = float(node.get(coordinate, 0))
+            except (TypeError, ValueError) as error:
+                raise AppError(f"节点 {node_id} 的 {coordinate} 不是有效数字") from error
+            if not math.isfinite(coordinate_value):
+                raise AppError(f"节点 {node_id} 的 {coordinate} 不是有限数字")
+        node["id"] = node_id
+        node["input_num"] = inputs
+        node["output_num"] = outputs
+        node_ports[node_id] = (inputs, outputs)
+        nodes.append(node)
+
+    relations: list[dict[str, Any]] = []
+    for index, raw in enumerate(relations_value):
+        if not isinstance(raw, dict):
+            raise AppError(f"第 {index + 1} 条连线不是对象")
+        relation = dict(raw)
+        src_id = integer_field(relation.get("src_node_id", 0), f"连线 {index + 1} 起点 ID")
+        dst_id = integer_field(relation.get("dst_node_id", 0), f"连线 {index + 1} 终点 ID")
+        src_port = integer_field(relation.get("src_port_id", 0), f"连线 {index + 1} 起点端口")
+        dst_port = integer_field(relation.get("dst_port_id", 0), f"连线 {index + 1} 终点端口")
+        if src_id == 0 and dst_id == 0:
+            raise AppError(f"连线 {index + 1} 不能同时连接两个外部边界")
+        if src_id and src_id not in node_ports:
+            raise AppError(f"连线 {index + 1} 引用了不存在的起点节点 {src_id}")
+        if dst_id and dst_id not in node_ports:
+            raise AppError(f"连线 {index + 1} 引用了不存在的终点节点 {dst_id}")
+        if src_id and src_port >= node_ports[src_id][1]:
+            raise AppError(f"连线 {index + 1} 超出节点 {src_id} 的输出端口范围")
+        if dst_id and dst_port >= node_ports[dst_id][0]:
+            raise AppError(f"连线 {index + 1} 超出节点 {dst_id} 的输入端口范围")
+        if dst_id == 0:
+            data_type = relation.get("data_type") or []
+            if not isinstance(data_type, list):
+                raise AppError(f"连线 {index + 1} 的 data_type 必须是数组")
+            data_pos = relation.get("data_pos") or []
+            if not isinstance(data_pos, list):
+                raise AppError(f"连线 {index + 1} 的 data_pos 必须是数组")
+            relation["data_type"] = data_type
+            relation["data_pos"] = data_pos
+        else:
+            # data_type / data_pos 是 SDK 最终输出关系的专用字段。普通节点关系
+            # 必须保持原数据库的简洁结构，避免编辑器制造空 data_type。
+            relation.pop("data_type", None)
+            relation.pop("data_pos", None)
+        relation.update(
+            {
+                "src_node_id": src_id,
+                "dst_node_id": dst_id,
+                "src_port_id": src_port,
+                "dst_port_id": dst_port,
+            }
+        )
+        relations.append(relation)
+
+    try:
+        json.dumps(nodes, ensure_ascii=False, allow_nan=False)
+        json.dumps(relations, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise AppError("节点或连线包含无法保存的 JSON 数据") from error
+    return nodes, relations
+
+
+def create_encrypted_backup(session: DatabaseSession, source: sqlite.Connection) -> Path:
+    assert session.path is not None and session.password is not None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup_path = session.path.with_name(f"{session.path.stem}.backup-{stamp}{session.path.suffix}")
+    target = sqlite.connect(str(backup_path))
+    try:
+        escaped_password = session.password.replace("'", "''")
+        target.execute(f"PRAGMA key='{escaped_password}'")
+        target.execute("PRAGMA cipher_compatibility=4")
+        source.backup(target)
+    except Exception:
+        target.close()
+        backup_path.unlink(missing_ok=True)
+        raise
+    else:
+        target.close()
+    return backup_path
+
+
+def save_workflow_edit(
+    session: DatabaseSession,
+    table: str,
+    row_id: int,
+    expected_revision: str,
+    nodes_value: Any,
+    relations_value: Any,
+) -> dict[str, Any]:
+    if table not in ALLOWED_TABLES:
+        raise AppError("不支持的数据表")
+    nodes, relations = validate_workflow_edit(nodes_value, relations_value)
+    node_field = "merge_nodes" if table == "workflow_group" else "nodes"
+    with session.open(writable=True) as connection:
+        row = connection.execute(
+            f'SELECT * FROM "{table}" WHERE id = ?', (row_id,)
+        ).fetchone()
+        if row is None:
+            raise AppError("找不到该工作流")
+        if workflow_revision(table, row) != expected_revision:
+            raise ConflictError("该工作流已被其他程序修改，请重新载入后再编辑")
+
+        try:
+            backup_path = create_encrypted_backup(session, connection)
+        except (OSError, sqlite.DatabaseError) as error:
+            raise AppError(f"创建数据库备份失败：{error}") from error
+
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            latest = connection.execute(
+                f'SELECT * FROM "{table}" WHERE id = ?', (row_id,)
+            ).fetchone()
+            if latest is None or workflow_revision(table, latest) != expected_revision:
+                raise ConflictError("该工作流已被其他程序修改，请重新载入后再编辑")
+            connection.execute(
+                f'UPDATE "{table}" SET "{node_field}" = ?, relations = ? WHERE id = ?',
+                (
+                    json.dumps(nodes, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+                    json.dumps(relations, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+                    row_id,
+                ),
+            )
+            saved = connection.execute(
+                f'SELECT * FROM "{table}" WHERE id = ?', (row_id,)
+            ).fetchone()
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+    assert saved is not None
+    graph = transform_graph(table, saved)
+    return {"graph": graph, "backupPath": str(backup_path)}
+
+
+def audit_database(session: DatabaseSession) -> dict[str, Any]:
+    summary = {
+        "workflowCount": 0,
+        "nodeCount": 0,
+        "relationCount": 0,
+        "sdkOutputRelationCount": 0,
+        "internalDataTypeCount": 0,
+        "internalDataPosCount": 0,
+        "nodeIdIssueCount": 0,
+        "parameterLengthIssueCount": 0,
+        "missingStandardFieldCount": 0,
+    }
+    standard_fields = {
+        "concurrent_num",
+        "flag",
+        "id",
+        "input_num",
+        "limit_num",
+        "output_num",
+        "plugin",
+        "func",
+        "posx",
+        "posy",
+        "input_param",
+        "output_param",
+    }
+    templates_by_identity: dict[str, dict[str, Any]] = {}
+    with session.open() as connection:
+        for table, node_field in (
+            ("workflow_group", "merge_nodes"),
+            ("workflow_library", "nodes"),
+        ):
+            rows = connection.execute(
+                f'SELECT id, "{node_field}", relations FROM "{table}"'
+            ).fetchall()
+            summary["workflowCount"] += len(rows)
+            for row in rows:
+                nodes = parse_json_array(row[node_field])
+                relations = parse_json_array(row["relations"])
+                summary["nodeCount"] += len(nodes)
+                summary["relationCount"] += len(relations)
+                stored_ids = [int(number(node.get("id"), index + 1)) for index, node in enumerate(nodes)]
+                if stored_ids != list(range(1, len(nodes) + 1)):
+                    summary["nodeIdIssueCount"] += 1
+                for node in nodes:
+                    inputs = max(0, int(number(node.get("input_num"), 0)))
+                    outputs = max(0, int(number(node.get("output_num"), 0)))
+                    input_params = node.get("input_param")
+                    output_params = node.get("output_param")
+                    if not isinstance(input_params, list) or len(input_params) != inputs:
+                        summary["parameterLengthIssueCount"] += 1
+                    if not isinstance(output_params, list) or len(output_params) != outputs:
+                        summary["parameterLengthIssueCount"] += 1
+                    if not standard_fields.issubset(node):
+                        summary["missingStandardFieldCount"] += 1
+                    plugin = str(node.get("plugin") or "")
+                    func = str(node.get("func") or "")
+                    if not func:
+                        continue
+                    identity = json.dumps(
+                        [plugin, func, inputs, outputs], ensure_ascii=False
+                    )
+                    templates_by_identity.setdefault(
+                        identity,
+                        {
+                            "plugin": plugin,
+                            "func": func,
+                            "input_num": inputs,
+                            "output_num": outputs,
+                            "sourceTable": table,
+                            "sourceWorkflowId": row["id"],
+                            "raw": node,
+                        },
+                    )
+                for relation in relations:
+                    dst_id = int(number(relation.get("dst_node_id"), 0))
+                    if dst_id == 0:
+                        summary["sdkOutputRelationCount"] += 1
+                    else:
+                        if "data_type" in relation:
+                            summary["internalDataTypeCount"] += 1
+                        if "data_pos" in relation:
+                            summary["internalDataPosCount"] += 1
+
+    templates = sorted(
+        templates_by_identity.values(),
+        key=lambda item: (item["plugin"].lower(), item["func"].lower(), item["input_num"], item["output_num"]),
+    )
+    return {"summary": summary, "templates": templates}
 
 
 def transform_graph(table: str, row: sqlite.Row) -> dict[str, Any]:
@@ -226,8 +514,10 @@ def transform_graph(table: str, row: sqlite.Row) -> dict[str, Any]:
     occupied_sink_positions: set[tuple[float, float]] = set()
     for sink_index, group in enumerate(sink_groups.values()):
         positions_for_group = group["positions"]
-        x = max(
-            [max_x + 360, *(point[0] for point in positions_for_group)]
+        x = (
+            sum(point[0] for point in positions_for_group) / len(positions_for_group)
+            if positions_for_group
+            else max_x + 360
         )
         y = (
             sum(point[1] for point in positions_for_group) / len(positions_for_group)
@@ -303,6 +593,7 @@ def transform_graph(table: str, row: sqlite.Row) -> dict[str, Any]:
 
     return {
         "id": row["id"],
+        "revision": workflow_revision(table, row),
         "title": title,
         "table": table,
         "metadata": metadata,
@@ -341,17 +632,39 @@ class AppHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         route = urlparse(self.path).path
-        if route != "/api/connect":
-            self.send_error_json("接口不存在", HTTPStatus.NOT_FOUND)
-            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length > 20 * 1024 * 1024:
+                raise AppError("请求内容不能超过 20 MB")
             payload = json.loads(self.rfile.read(length) or b"{}")
-            with SESSION_LOCK:
-                result = SESSION.connect(payload.get("path", ""), payload.get("password", ""))
+            if route == "/api/connect":
+                with SESSION_LOCK:
+                    result = SESSION.connect(payload.get("path", ""), payload.get("password", ""))
+            elif route == "/api/workflow/save":
+                table = payload.get("table", "")
+                row_id = integer_field(payload.get("id"), "工作流 ID", minimum=1)
+                revision = payload.get("revision", "")
+                if not isinstance(revision, str) or not revision:
+                    raise AppError("缺少原始数据版本")
+                with SESSION_LOCK:
+                    result = save_workflow_edit(
+                        SESSION,
+                        table,
+                        row_id,
+                        revision,
+                        payload.get("nodes"),
+                        payload.get("relations"),
+                    )
+            else:
+                self.send_error_json("接口不存在", HTTPStatus.NOT_FOUND)
+                return
             self.send_json(result)
+        except ConflictError as error:
+            self.send_error_json(str(error), HTTPStatus.CONFLICT)
         except (AppError, json.JSONDecodeError) as error:
             self.send_error_json(str(error))
+        except sqlite.DatabaseError as error:
+            self.send_error_json(f"数据库写入失败：{error}")
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -380,6 +693,13 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/items":
             self.handle_items(parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/audit":
+            try:
+                with SESSION_LOCK:
+                    self.send_json(audit_database(SESSION))
+            except (AppError, sqlite.DatabaseError) as error:
+                self.send_error_json(str(error))
             return
         if parsed.path == "/api/graph":
             self.handle_graph(parse_qs(parsed.query))
