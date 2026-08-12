@@ -66,8 +66,16 @@ if (-not (Test-Path -LiteralPath $Python)) {
     python -m venv (Join-Path $ProjectRoot ".venv")
 }
 
-& $Python -c "from sqlcipher3 import dbapi2" *> $null
-if ($LASTEXITCODE -ne 0) {
+$PreviousErrorActionPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    & $Python -c "from sqlcipher3 import dbapi2" *> $null
+    $DependencyCheckExitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $PreviousErrorActionPreference
+}
+
+if ($DependencyCheckExitCode -ne 0) {
     & $Python -m pip install -r (Join-Path $ProjectRoot "requirements.txt")
 }
 
