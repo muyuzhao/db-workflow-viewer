@@ -19,7 +19,10 @@
           <span class="brand-mark">WV</span>
           <div>
             <h1>Workflow Viewer</h1>
-            <p id="connection-label">等待连接数据库</p>
+            <div class="connection-picker">
+              <p id="connection-label">Waiting for database</p>
+              <select id="db-switcher" class="db-switcher" aria-label="Database" hidden></select>
+            </div>
           </div>
         </div>
         <div class="topbar-current" aria-live="polite">

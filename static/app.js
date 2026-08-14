@@ -24,6 +24,8 @@ const state = {
   newOutputPosition: null,
   insertEdgeKey: null,
   audit: null,
+  dbSessions: [],
+  activeSessionId: null,
 };
 
 const elements = {
@@ -38,6 +40,7 @@ const elements = {
   tableLabel: document.querySelector("#table-label"),
   stats: document.querySelector("#graph-stats"),
   connectionLabel: document.querySelector("#connection-label"),
+  dbSwitcher: document.querySelector("#db-switcher"),
   dialog: document.querySelector("#connect-dialog"),
   form: document.querySelector("#connect-form"),
   dbPath: document.querySelector("#db-path"),
@@ -119,6 +122,82 @@ function showConnectDialog() {
   setTimeout(() => elements.dbPassword.focus(), 50);
 }
 
+async function pickDatabase() {
+  if (elements.dbSwitcher.disabled) return;
+  try {
+    const result = await request("/api/database/pick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (!result.path || !confirmLeaveEditing()) return;
+    elements.dbPath.value = result.path;
+    showConnectDialog();
+  } catch (error) {
+    showCopyToast(error.message);
+  }
+}
+
+function updateCounts(counts = {}) {
+  document.querySelector("#group-count").textContent = counts.workflow_group ?? 0;
+  document.querySelector("#library-count").textContent = counts.workflow_library ?? 0;
+}
+
+function renderSessionSwitcher(pathFallback = "") {
+  const sessions = state.dbSessions || [];
+  elements.dbSwitcher.replaceChildren();
+  if (!sessions.length) {
+    elements.dbSwitcher.hidden = true;
+    elements.connectionLabel.hidden = false;
+    elements.connectionLabel.textContent = pathFallback || "Waiting for database";
+    return;
+  }
+  sessions.forEach((session) => {
+    const option = document.createElement("option");
+    option.value = session.id;
+    option.textContent = session.path;
+    option.title = session.path;
+    option.selected = session.id === state.activeSessionId;
+    elements.dbSwitcher.append(option);
+  });
+  elements.dbSwitcher.hidden = false;
+  elements.connectionLabel.hidden = true;
+  elements.dbSwitcher.title = sessions.find((session) => session.id === state.activeSessionId)?.path || "";
+}
+
+function updateSessionState(payload) {
+  state.dbSessions = payload.sessions || state.dbSessions || [];
+  state.activeSessionId = payload.activeId || state.activeSessionId;
+  updateCounts(payload.counts || {});
+  renderSessionSwitcher(payload.path || "");
+}
+
+async function switchDatabase() {
+  const nextId = elements.dbSwitcher.value;
+  if (!nextId || nextId === state.activeSessionId) return;
+  if (!confirmLeaveEditing()) {
+    renderSessionSwitcher();
+    return;
+  }
+  elements.dbSwitcher.disabled = true;
+  try {
+    const result = await request("/api/session/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: nextId }),
+    });
+    updateSessionState(result);
+    state.audit = null;
+    elements.search.value = "";
+    await loadItems();
+  } catch (error) {
+    showCopyToast(error.message);
+    renderSessionSwitcher();
+  } finally {
+    elements.dbSwitcher.disabled = false;
+  }
+}
+
 async function connectDatabase(event) {
   event.preventDefault();
   elements.submitConnect.disabled = true;
@@ -130,10 +209,8 @@ async function connectDatabase(event) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: elements.dbPath.value.trim(), password: elements.dbPassword.value }),
     });
-    elements.connectionLabel.textContent = result.path;
+    updateSessionState(result);
     state.audit = null;
-    document.querySelector("#group-count").textContent = result.counts.workflow_group;
-    document.querySelector("#library-count").textContent = result.counts.workflow_library;
     elements.dbPassword.value = "";
     elements.dialog.close();
     await loadItems();
@@ -1319,10 +1396,10 @@ function applyEdgeEndpoints(edge, source, target) {
   edge.target = target.nodeKey;
   edge.sourcePort = sourceNode.kind === "source" ? 0 : source.port;
   edge.targetPort = targetNode.kind === "sink" ? 0 : target.port;
-  edge.raw.src_node_id = sourceNode.kind === "node" ? sourceNode.nodeId : 0;
-  edge.raw.src_port_id = sourceNode.kind === "source" ? Number(sourceNode.raw.port ?? source.port) : source.port;
   edge.raw.dst_node_id = targetNode.kind === "node" ? targetNode.nodeId : 0;
   edge.raw.dst_port_id = targetNode.kind === "sink" ? 0 : target.port;
+  edge.raw.src_node_id = sourceNode.kind === "node" ? sourceNode.nodeId : 0;
+  edge.raw.src_port_id = sourceNode.kind === "source" ? Number(sourceNode.raw.port ?? source.port) : source.port;
   if (targetNode.kind === "sink") {
     edge.raw.data_type = clone(targetNode.raw.data_type || []);
     edge.raw.data_pos = sinkDataPosition(targetNode);
@@ -1373,7 +1450,7 @@ function completeConnection(event) {
   if (edge) {
     applyEdgeEndpoints(edge, source, target);
   } else {
-    const raw = { src_node_id: 0, src_port_id: 0, dst_node_id: 0, dst_port_id: 0 };
+    const raw = { dst_node_id: 0, dst_port_id: 0, src_node_id: 0, src_port_id: 0 };
     const newEdge = { key: `edge:${state.graph.edges.length}`, source: "", target: "", sourcePort: 0, targetPort: 0, dataTypes: [], raw };
     applyEdgeEndpoints(newEdge, source, target);
     state.graph.edges.push(newEdge);
@@ -1716,6 +1793,11 @@ document.querySelectorAll(".tab").forEach((tab) => {
 });
 
 elements.search.addEventListener("input", renderList);
+elements.dbSwitcher.addEventListener("change", switchDatabase);
+elements.dbSwitcher.addEventListener("dblclick", (event) => {
+  event.preventDefault();
+  pickDatabase();
+});
 elements.form.addEventListener("submit", connectDatabase);
 document.querySelector("#connect-button").addEventListener("click", showConnectDialog);
 document.querySelector("#cancel-connect").addEventListener("click", () => elements.dialog.close());
@@ -1779,6 +1861,12 @@ elements.canvas.addEventListener("contextmenu", (event) => {
   if (event.target !== elements.canvas) return;
   event.preventDefault();
   if (state.editing) {
+    if (state.focusedNodeKey || state.selectedEdgeKey) {
+      closeDetails();
+      clearEdgeSelection();
+      window.getSelection()?.removeAllRanges();
+      return;
+    }
     const point = graphPoint(event.clientX, event.clientY);
     openNodeDialog("new", null, { x: Math.round(point.x - 115), y: Math.round(point.y - 46) });
     return;
@@ -1842,9 +1930,7 @@ updateEditorButtons();
     const status = await request("/api/status");
     elements.dbPath.value = status.defaultPath || elements.dbPath.value;
     if (status.connected) {
-      elements.connectionLabel.textContent = status.path;
-      document.querySelector("#group-count").textContent = status.counts?.workflow_group ?? 0;
-      document.querySelector("#library-count").textContent = status.counts?.workflow_library ?? 0;
+      updateSessionState(status);
       await loadItems();
     } else {
       showConnectDialog();

@@ -96,8 +96,115 @@ class DatabaseSession:
 
 
 SESSION = DatabaseSession()
+SESSIONS: dict[str, DatabaseSession] = {}
+ACTIVE_SESSION_ID: str | None = None
 SESSION_LOCK = threading.RLock()
 
+
+def session_id_for_path(path: Path) -> str:
+    return str(path)
+
+
+def session_label(path: Path) -> str:
+    parent = path.parent.name
+    return f"{parent}\\{path.name}" if parent else path.name
+
+
+def table_counts(session: DatabaseSession) -> dict[str, int]:
+    with session.open() as connection:
+        return {
+            table: connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+            for table in sorted(ALLOWED_TABLES)
+        }
+
+
+def session_summaries() -> list[dict[str, str]]:
+    return [
+        {"id": session_id, "path": str(session.path), "label": session_label(session.path)}
+        for session_id, session in SESSIONS.items()
+        if session.path is not None
+    ]
+
+
+def activate_session(session_id: str) -> dict[str, Any]:
+    global SESSION, ACTIVE_SESSION_ID
+    if session_id not in SESSIONS:
+        raise AppError("Database session not found")
+    SESSION = SESSIONS[session_id]
+    ACTIVE_SESSION_ID = session_id
+    counts = table_counts(SESSION)
+    assert SESSION.path is not None
+    return {
+        "connected": True,
+        "activeId": ACTIVE_SESSION_ID,
+        "path": str(SESSION.path),
+        "counts": counts,
+        "sessions": session_summaries(),
+    }
+
+
+def connect_database(path_value: str, password: str) -> dict[str, Any]:
+    global SESSION, ACTIVE_SESSION_ID
+    session = DatabaseSession()
+    result = session.connect(path_value, password)
+    assert session.path is not None
+    session_id = session_id_for_path(session.path)
+    SESSIONS[session_id] = session
+    SESSION = session
+    ACTIVE_SESSION_ID = session_id
+    result.update({
+        "connected": True,
+        "activeId": ACTIVE_SESSION_ID,
+        "sessions": session_summaries(),
+    })
+    return result
+
+
+def pick_database_file(initial_path: str = "") -> str:
+    initial = Path(initial_path).expanduser() if initial_path else ROOT
+    initial_directory = initial.parent if initial.suffix else initial
+    if not initial_directory.is_dir():
+        initial_directory = Path.home()
+    powershell_script = r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Select workflow database'
+$dialog.Filter = 'Database files (*.db)|*.db|All files (*.*)|*.*'
+$dialog.InitialDirectory = $args[0]
+$dialog.CheckFileExists = $true
+$dialog.Multiselect = $false
+try {
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Out.Write($dialog.FileName)
+    }
+} finally {
+    $dialog.Dispose()
+}
+"""
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                powershell_script,
+                str(initial_directory),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AppError("\u65e0\u6cd5\u6253\u5f00\u6570\u636e\u5e93\u6587\u4ef6\u9009\u62e9\u7a97\u53e3") from error
+    if result.returncode != 0:
+        raise AppError("\u65e0\u6cd5\u6253\u5f00\u6570\u636e\u5e93\u6587\u4ef6\u9009\u62e9\u7a97\u53e3")
+    return result.stdout.strip()
 
 def parse_json_array(value: Any) -> list[dict[str, Any]]:
     if not value:
@@ -108,6 +215,62 @@ def parse_json_array(value: Any) -> list[dict[str, Any]]:
         return []
     return parsed if isinstance(parsed, list) else []
 
+
+def preserve_json_field_order(value: Any, original: Any) -> Any:
+    """Restore object key order from stored JSON while keeping edited values."""
+    if isinstance(value, dict):
+        ordered: dict[str, Any] = {}
+        original_object = original if isinstance(original, dict) else {}
+        for key, original_value in original_object.items():
+            if key in value:
+                ordered[key] = preserve_json_field_order(value[key], original_value)
+        for key, current_value in value.items():
+            if key not in ordered:
+                ordered[key] = preserve_json_field_order(current_value, None)
+        return ordered
+    if isinstance(value, list):
+        original_items = original if isinstance(original, list) else []
+        return [
+            preserve_json_field_order(
+                item,
+                original_items[index] if index < len(original_items) else None,
+            )
+            for index, item in enumerate(value)
+        ]
+    return value
+
+
+def preserve_collection_field_order(
+    values: list[dict[str, Any]],
+    originals: list[dict[str, Any]],
+    identity_fields: tuple[str, ...],
+    new_field_order: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Match existing records before restoring their recursive object key order."""
+    unused_originals = set(range(len(originals)))
+    same_length = len(values) == len(originals)
+    result: list[dict[str, Any]] = []
+    for index, value in enumerate(values):
+        match_index = next(
+            (
+                candidate_index
+                for candidate_index in unused_originals
+                if all(
+                    value.get(field) == originals[candidate_index].get(field)
+                    for field in identity_fields
+                )
+            ),
+            None,
+        )
+        if match_index is None and same_length and index in unused_originals:
+            match_index = index
+        original = originals[match_index] if match_index is not None else None
+        if original is None and new_field_order:
+            original = {field: None for field in new_field_order if field in value}
+        if match_index is not None:
+            unused_originals.remove(match_index)
+        result.append(preserve_json_field_order(value, original))
+    return result
 
 def number(value: Any, default: float = 0) -> float:
     try:
@@ -278,6 +441,17 @@ def save_workflow_edit(
             ).fetchone()
             if latest is None or workflow_revision(table, latest) != expected_revision:
                 raise ConflictError("该工作流已被其他程序修改，请重新载入后再编辑")
+            nodes = preserve_collection_field_order(
+                nodes,
+                parse_json_array(latest[node_field]),
+                ("id",),
+            )
+            relations = preserve_collection_field_order(
+                relations,
+                parse_json_array(latest["relations"]),
+                ("src_node_id", "src_port_id", "dst_node_id", "dst_port_id"),
+                ("dst_node_id", "dst_port_id", "src_node_id", "src_port_id"),
+            )
             connection.execute(
                 f'UPDATE "{table}" SET "{node_field}" = ?, relations = ? WHERE id = ?',
                 (
@@ -637,9 +811,15 @@ class AppHandler(BaseHTTPRequestHandler):
             if length > 20 * 1024 * 1024:
                 raise AppError("请求内容不能超过 20 MB")
             payload = json.loads(self.rfile.read(length) or b"{}")
-            if route == "/api/connect":
+            if route == "/api/database/pick":
+                initial_path = str(SESSION.path) if SESSION.path else ""
+                result = {"path": pick_database_file(initial_path)}
+            elif route == "/api/connect":
                 with SESSION_LOCK:
-                    result = SESSION.connect(payload.get("path", ""), payload.get("password", ""))
+                    result = connect_database(payload.get("path", ""), payload.get("password", ""))
+            elif route == "/api/session/switch":
+                with SESSION_LOCK:
+                    result = activate_session(str(payload.get("id", "")))
             elif route == "/api/workflow/save":
                 table = payload.get("table", "")
                 row_id = integer_field(payload.get("id"), "工作流 ID", minimum=1)
@@ -685,9 +865,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_json(
                     {
                         "connected": SESSION.connected,
+                        "activeId": ACTIVE_SESSION_ID,
                         "path": str(SESSION.path) if SESSION.path else None,
                         "defaultPath": getattr(self.server, "default_db_path", ""),
                         "counts": counts,
+                        "sessions": session_summaries(),
                     }
                 )
             return
